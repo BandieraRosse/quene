@@ -5,181 +5,175 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <sys/syscall.h>
+#include <time.h>
 
-// struct timespec {
-//     unsigned long st_atime_sec;
-//     unsigned long st_atime_nsec;
-// };
-typedef int clockid_t;
-#define SYS_clock_gettime       228
+
 #define CLOCK_REALTIME 0
 
-int __clock_gettime(clockid_t clockid, struct timespec *tp)
-{
+int __clock_gettime(clockid_t clockid, struct timespec *tp) {
     return syscall(SYS_clock_gettime, clockid, tp);
 }
 
-#define QUENE_SIZE 65536
-struct quene{
-    int lock;
-    int num;//元素个数
-    int head;//队头
+#define QUEUE_SIZE 65536  // 修正拼写错误
+
+// 使用pthread自旋锁或互斥锁
+typedef struct {
+    pthread_spinlock_t spinlock;  // 或使用 pthread_mutex_t
+    _Atomic int num;              // 原子计数器
+    int head;
     int tail;
-    int value[QUENE_SIZE];
-};
+    int value[QUEUE_SIZE];
+} Queue;
 
-#define THREAD_NUM 16
+#define THREAD_NUM 128
+#define TASK_LIMIT 1000000  // 增加测试次数
 
-void init_quene(struct quene *quene)
-{
-    quene->lock=0;
-    quene->num=0;
-    quene->head=0;
-    quene->tail=0;
-    memset(quene, 0, QUENE_SIZE);
+// 全局原子计数器
+_Atomic int task_limit = 0;
+_Atomic int produced = 0;
+_Atomic int consumed = 0;
+
+void init_queue(Queue *queue) {
+    pthread_spin_init(&queue->spinlock, PTHREAD_PROCESS_PRIVATE);
+    atomic_store(&queue->num, 0);
+    queue->head = 0;
+    queue->tail = 0;
+    memset(queue->value, 0, sizeof(queue->value));
 }
 
-int in_quene(struct quene *quene, int value)
-{
-    while(quene->lock==1)
-        sched_yield();
-    quene->lock=1;
+void destroy_queue(Queue *queue) {
+    pthread_spin_destroy(&queue->spinlock);
+}
 
-    if(quene->num==QUENE_SIZE)
-        return -1;
-    quene->value[quene->head] = value;
-    quene->num++;
-    quene->head++;
-    printf("in_quene, quene->head: %d, quene->num: %d\n", quene->head, quene->num);
-    if(quene->head==QUENE_SIZE)
-        quene->head=0;
-
-    quene->lock=0;
+// 使用自旋锁的入队操作
+int enqueue(Queue *queue, int value) {
+    pthread_spin_lock(&queue->spinlock);
+    
+    int num = atomic_load(&queue->num);
+    if (num == QUEUE_SIZE) {
+        pthread_spin_unlock(&queue->spinlock);
+        return -1;  // 队列满
+    }
+    
+    queue->value[queue->head] = value;
+    queue->head = (queue->head + 1) % QUEUE_SIZE;
+    atomic_fetch_add(&queue->num, 1);
+    
+    pthread_spin_unlock(&queue->spinlock);
     return 0;
 }
 
-int out_quene(struct quene *quene, int *right)
-{
-    while(quene->lock==1)
-        sched_yield();
-    quene->lock=1;
-
-    if(quene->num==0)
-    {
-        *right = -1;
+// 使用自旋锁的出队操作
+int dequeue(Queue *queue, int *success) {
+    pthread_spin_lock(&queue->spinlock);
+    
+    int num = atomic_load(&queue->num);
+    if (num == 0) {
+        pthread_spin_unlock(&queue->spinlock);
+        *success = 0;
         return 0;
     }
-    int ret = quene->value[quene->tail];
-    quene->num--;
-    quene->tail++;
-    if(quene->tail==QUENE_SIZE)
-        quene->tail=0;
-
-    quene->lock=0;
-    *right = 0;
+    
+    int ret = queue->value[queue->tail];
+    queue->tail = (queue->tail + 1) % QUEUE_SIZE;
+    atomic_fetch_sub(&queue->num, 1);
+    
+    pthread_spin_unlock(&queue->spinlock);
+    *success = 1;
     return ret;
 }
 
-struct quene *quene;
-#define TASK_LIMIT 100 //执行次数
-int task_limit = 0;
-
-//入队
-void* task(void* arg) {
-    int thread_id = *(int*)arg;
-    // printf("线程 %d 开始执行任务\n", thread_id);
+// 生产者线程。 生产然后消费
+void* producer_task(void* arg) {
+    Queue* queue = (Queue*)arg;
+    int success;
     
-    while(task_limit<TASK_LIMIT)
-    {
-        if(in_quene(quene, 2)==0)
-            task_limit++;
+    while (atomic_load(&produced) < TASK_LIMIT) {
+        if (enqueue(queue, 2) == 0) {
+            atomic_fetch_add(&produced, 1);
+        }
+        // 可以添加usleep(1)来减少CPU占用
+        int val = dequeue(queue, &success);
+        if (success) {
+            atomic_fetch_add(&consumed, 1);
+        }
     }
     
-    // printf("线程 %d 完成任务\n", thread_id);
     return NULL;
 }
 
-void* task_out(void* arg) {
-    int thread_id = *(int*)arg;
-    // printf("线程 %d 开始执行任务\n", thread_id);
+// 消费者线程
+void* consumer_task(void* arg) {
+    Queue* queue = (Queue*)arg;
+    int success;
     
-    int right=0;
-    while(task_limit<TASK_LIMIT)
-    {
-        right=1;
-        int ret = out_quene(quene, &right);
-        if(right==0)
-            task_limit++;
+    while (atomic_load(&consumed) < TASK_LIMIT) {
+        int val = dequeue(queue, &success);
+        if (success) {
+            atomic_fetch_add(&consumed, 1);
+        }
     }
     
-    // printf("线程 %d 完成任务\n", thread_id);
     return NULL;
 }
 
-int main()
-{
-    struct timespec tp;
-    struct timespec tp1;
+int main() {
+    struct timespec tp, tp1;
     __clock_gettime(CLOCK_REALTIME, &tp);
-    printf("开始时间: %lu+%lu微秒\n", tp.tv_sec, tp.tv_nsec/1000);
+    printf("开始时间: %ld秒 %ld纳秒\n", tp.tv_sec, tp.tv_nsec);
 
-    /* start */
-    // usleep(1000000);
-    quene = malloc(sizeof(struct quene));
-    init_quene(quene);
-    printf("quene init\n");
+    // 初始化队列
+    Queue *queue = malloc(sizeof(Queue));
+    init_queue(queue);
+    printf("队列初始化完成\n");
 
-    //入队
-    pthread_t threads[THREAD_NUM];
-    int thread_ids[THREAD_NUM];
-    //出队
-    pthread_t threads_out[THREAD_NUM];
-    int thread_ids_out[THREAD_NUM];
     // 创建线程
+    pthread_t producers[THREAD_NUM];
+    pthread_t consumers[THREAD_NUM];
+    
+    // 创建生产者线程
     for (int i = 0; i < THREAD_NUM; i++) {
-        thread_ids[i] = i;
-        if (pthread_create(&threads[i], NULL, task, &thread_ids[i]) != 0) {
-            printf("创建线程失败");
-            exit(0);
-            return 1;
-        }
-        //出队，消费者
-        thread_ids_out[i] = THREAD_NUM+i;
-        if (pthread_create(&threads_out[i], NULL, task_out, &thread_ids_out[i]) != 0) {
-            printf("创建线程失败");
-            exit(0);
-            return 1;
+        if (pthread_create(&producers[i], NULL, producer_task, queue) != 0) {
+            perror("创建生产者线程失败");
+            exit(EXIT_FAILURE);
         }
     }
-    //等待所有线程退出
-    for (int i = 0; i < THREAD_NUM; i++) {
-        pthread_join(threads[i], NULL);
-        pthread_join(threads_out[i], NULL);
-    }
-
-
-    // int right;
-    // task_limit=0;
-    // while(task_limit<100000000)//一亿次，约一秒
-    // {
-    //     in_quene(quene, 1);
-    //     int ret = out_quene(quene, &right);
-    //     // printf("返回值: %d\n", ret);
-    //     task_limit++;
+    
+    // 创建消费者线程
+    // for (int i = 0; i < THREAD_NUM; i++) {
+    //     if (pthread_create(&consumers[i], NULL, consumer_task, queue) != 0) {
+    //         perror("创建消费者线程失败");
+    //         exit(EXIT_FAILURE);
+    //     }
     // }
-
-
-    __clock_gettime(CLOCK_REALTIME, &tp1);
-    long sec = tp1.tv_sec-tp.tv_sec;
-    long nsec;
-    if(tp1.tv_nsec < tp.tv_nsec)
-    {
-        sec--;
-        nsec = 1000000000 + tp1.tv_nsec - tp.tv_nsec;
+    
+    // 等待所有线程完成
+    for (int i = 0; i < THREAD_NUM; i++) {
+        pthread_join(producers[i], NULL);
+        // pthread_join(consumers[i], NULL);
     }
-    else
-        nsec = tp1.tv_nsec - tp.tv_nsec;
-    printf("结束时间: %lu+%lu微秒, 用时: %lu+%lu微秒\n", tp1.tv_sec, tp1.tv_sec/1000, sec, nsec/1000);
+    
+    // 验证结果
+    printf("生产数量: %d\n", atomic_load(&produced));
+    printf("消费数量: %d\n", atomic_load(&consumed));
+    printf("队列剩余元素: %d\n", atomic_load(&queue->num));
+    
+    __clock_gettime(CLOCK_REALTIME, &tp1);
+    long sec = tp1.tv_sec - tp.tv_sec;
+    long nsec = tp1.tv_nsec - tp.tv_nsec;
+    
+    if (nsec < 0) {
+        sec--;
+        nsec += 1000000000L;
+    }
+    
+    printf("结束时间: %ld秒 %ld纳秒\n", tp1.tv_sec, tp1.tv_nsec);
+    printf("总用时: %ld秒 %ld微秒\n", sec, nsec/1000);
+    
+    // 清理资源
+    destroy_queue(queue);
+    free(queue);
     
     return 0;
 }
